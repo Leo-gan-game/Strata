@@ -167,6 +167,10 @@ bool ple_batch_enabled() {
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
 
+#if defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL)
+#include <cublas_v2.h>
+#define STRATA_PAIR_CUBLAS 1
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -2021,6 +2025,7 @@ struct Prefill::Impl {
     // R9700 EXACT=1: 4-stream bit-exact concurrent resident expert dequant + hipBLASEx execution
     static constexpr int EX_STREAMS = 8;
     cudaStream_t ex_stream[EX_STREAMS] = {};
+    void* pair_blas = nullptr;
     void* ex_blas[EX_STREAMS] = {};
     cudaEvent_t ex_start = nullptr;
     cudaEvent_t ex_done[EX_STREAMS] = {};
@@ -2232,6 +2237,7 @@ void Prefill::release() {
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     for (int i = 0; i < Impl::EX_STREAMS; ++i) {
         if (impl_->ex_stream[i]) (void) cudaStreamSynchronize(impl_->ex_stream[i]);
+        if (i == 0 && impl_->pair_blas) Gemm::destroy_f16_handle(impl_->pair_blas);
         if (impl_->ex_blas[i]) Gemm::destroy_f16_handle(impl_->ex_blas[i]);
         if (impl_->ex_done[i]) (void) cudaEventDestroy(impl_->ex_done[i]);
         if (impl_->ex_stream[i]) (void) cudaStreamDestroy(impl_->ex_stream[i]);
@@ -12310,6 +12316,32 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     // the MoE buffers' rows (Xq, GU, H, Hq, Dm): a group's most (STRATA_PF_GROUP_SCRATCH: the scratch's cap)
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
 
+
+    // Opt in only on fully packed image reads. The serving gate excludes decoding slots.
+    auto pair_option = [](const char* key) {
+        const char* v = std::getenv(key);
+        return v && std::strcmp(v, "1") == 0;
+    };
+    const bool packed_pair = multi && segs.size() == 2 && segs[0].image_rows && segs[1].image_rows &&
+                             !paired && supers.size() == 1 && supers.front().size() >= 2 &&
+                             supers.front().front().seg == 0 && supers.front().back().seg == 1;
+    const bool cpu_pair = packed_pair && cpu_pool_ && pair_option("STRATA_PAIR_CPU") &&
+                          !g_share_blocked.load(std::memory_order_acquire);
+    bool group_pair = false;
+#ifdef STRATA_PAIR_CUBLAS
+    if (packed_pair && pair_option("STRATA_PAIR_GROUPED")) {
+        if (!m.pair_blas) m.pair_blas = Gemm::make_f16_handle(cs);
+        group_pair = m.pair_blas != nullptr;
+    }
+#endif
+    int cpu_count = 0, cpu_tokens = 0, gemm_pairs = 0;
+    double cpu_time = 0, cpu_wait = 0;
+    std::vector<float> host_in, host_out;
+    constexpr int pair_rows = 256;
+    if (cpu_pair) {
+        host_in.resize(pair_rows * N);
+        host_out.resize(pair_rows * N);
+    }
     // ---- one layer's experts over the super-chunk's Sn tokens
     auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
         const auto th0 = Clock::now();
@@ -12394,6 +12426,54 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 if (!off.empty()) off.back() = cursor;
             }
         }
+
+        // Only pinned, non-resident native experts can move. Never reorder stager jobs.
+        struct PoolLease {
+            bool held = false;
+            ~PoolLease() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
+        } lease;
+        size_t gpu_n = uniq.size();
+        int host_rows = 0;
+        const bool native_fp = fp16_l && lay.native && m.src;
+        if (cpu_pair && native_fp && !strata::kernels::cpu::q2_native_kernels(lay.fmt[l].gu_type) &&
+            lay.fmt[l].n_embd == N && lay.fmt[l].n_ff == kFF && !strata::kernels::cpu::q2_native_kernels(lay.fmt[l].d_type) &&
+            lay.fmt[l].h_bytes <= strata::kernels::cpu::kNativeHBytes && lay.fmt[l].act_bytes <= strata::kernels::cpu::kNativeActBytes) {
+            bool expected = false;
+            lease.held = g_cpu_pool_busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel);
+        }
+        if (lease.held) {
+            std::vector<int32_t> candidates;
+            for (int32_t e : uniq)
+                if (!resident(e) && cnt[e] <= 32 && m.src->pinned(l, e) && m.src->blob_stable(l, e))
+                    candidates.push_back(e);
+            std::stable_sort(candidates.begin(), candidates.end(), [&](int a, int b) { return cnt[a] < cnt[b]; });
+            for (int e : candidates) {
+                if (uniq.size() - gpu_n >= MMQ_GROUP || host_rows + cnt[e] > std::min<int64_t>(G, pair_rows)) break;
+                auto end = uniq.begin() + gpu_n;
+                auto pos = std::find(uniq.begin(), end, e);
+                if (pos == end) { err = "prefill: duplicate CPU expert selection"; return false; }
+                std::rotate(pos, pos + 1, end);   // move exactly e to the CPU tail
+                --gpu_n;
+                host_rows += cnt[e];
+            }
+        }
+        if (group_pair && native_fp) {
+            // Group similar widths within each ready tier. Longest first makes any
+            // padding a suffix, outside the rows consumed by scatter.
+            for (size_t a = 0; a < gpu_n;) {
+                const bool cached = resident(uniq[a]);
+                if (!cached && !m.src->pinned(l, uniq[a])) { ++a; continue; }
+                size_t b = a + 1;
+                while (b < gpu_n && cached == resident(uniq[b]) && (cached || m.src->pinned(l, uniq[b]))) ++b;
+                std::stable_sort(uniq.begin() + a, uniq.begin() + b, [&](int x, int y) { return cnt[x] > cnt[y]; });
+                a = b;
+            }
+        }
+        if (host_rows || (group_pair && native_fp)) {
+            int32_t cursor = 0;
+            for (int e : uniq) { off[e] = cursor; cursor += cnt[e]; }
+        }
+        const int64_t host_start = rows - host_rows;
         // the stager was started with every streamed expert of the layer when its attention halves began (the
         // prefetch); an expert the routing skipped is never waited for (a later job's issue covers its buffer)
         std::vector<int> job_of(uniq.size(), -1), stage_of(uniq.size(), -1);
@@ -12517,7 +12597,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             int32_t nr = 0, maxr = 0;
             int n_staged = 0;
             while (j < ents.size() && j - gp.j0 < (size_t) max_grp_exps && nr + ents[j].nr <= G) {
-                const bool is_stg = !resident(ents[j].e);
+                if (j > gp.j0 && ents[j].r0 == host_start) break;
+                const bool is_stg = ents[j].r0 < host_start && !resident(ents[j].e);
                 if (is_stg && n_staged >= max_grp_staged) break;
                 nr += ents[j].nr;
                 maxr = std::max(maxr, ents[j].nr);
@@ -12583,6 +12664,66 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int32_t* d_u_off = d_u_tok + rows;
         const int32_t* d_u_rows = d_u_off + rows + lm_entries_max(rows, G);
         const float* d_u_w = (const float*) (d_u_rows + rows);
+
+        std::future<double> host_work;
+        if (host_rows) {
+            // Gather just the assigned float rows as pairs of 16-bit words.
+            gather_rows16(reinterpret_cast<const uint16_t*>(lb.mixed), d_row_tok + host_start,
+                          reinterpret_cast<uint16_t*>(m.Dm), host_rows, 2 * N, cs);
+            if (cudaMemcpyAsync(host_in.data(), m.Dm, host_rows * N * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+                cudaStreamSynchronize(cs) != cudaSuccess) {
+                err = "prefill: CPU expert input transfer failed";
+                return false;
+            }
+            cpu_count += int(uniq.size() - gpu_n);
+            cpu_tokens += host_rows;
+            // Each task owns a complete, bounded tile. Do not reuse the decode
+            // pool's split-job buffers or point into a resizable activation array.
+            struct Tile { const uint8_t* blob; int start, width; };
+            std::vector<Tile> tiles;
+            int cursor = 0;
+            for (size_t i = gpu_n; i < uniq.size(); ++i) {
+                const int e = uniq[i];
+                const auto* blob = m.src->blob_stable(l, e);
+                if (!blob || off[e] != host_start + cursor || cursor + cnt[e] > host_rows) {
+                    err = "prefill: invalid CPU expert range";
+                    return false;
+                }
+                for (int r = 0; r < cnt[e]; r += strata::kernels::cpu::MAXT)
+                    tiles.push_back({blob, cursor + r, std::min<int>(cnt[e] - r, strata::kernels::cpu::MAXT)});
+                cursor += cnt[e];
+            }
+            if (cursor != host_rows) { err = "prefill: incomplete CPU expert range"; return false; }
+            host_work = std::async(std::launch::async, [&, l, tiles = std::move(tiles)] {
+                const auto begin = Clock::now();
+                using namespace strata::kernels::cpu;
+                struct Work { const NativeFmt* fmt; const Tile* tiles; const float* x; float* out; };
+                Work work{&lay.fmt[l], tiles.data(), host_in.data(), host_out.data()};
+                cpu_pool_->run_range((int) tiles.size(), [](void* arg, int idx) {
+                    const auto& w = *static_cast<Work*>(arg);
+                    const auto& t = w.tiles[idx];
+                    const auto& fmt = *w.fmt;
+                    alignas(64) static thread_local uint8_t act[MAXT][kNativeActBytes];
+                    alignas(64) static thread_local uint8_t hidden[MAXT][kNativeHBytes];
+                    alignas(64) static thread_local float tmp[MAXT][kFF];
+                    const void* x[MAXT] = {};
+                    const void* h[MAXT] = {};
+                    float* ff[MAXT] = {};
+                    float* out[MAXT] = {};
+                    for (int k = 0; k < t.width; ++k) {
+                        native_quant_act(fmt, w.x + (t.start + k) * N, act[k]);
+                        x[k] = act[k];
+                        ff[k] = tmp[k];
+                        h[k] = hidden[k];
+                        out[k] = w.out + (t.start + k) * N;
+                    }
+                    native_gu_rows(fmt, t.blob, x, t.width, ff, 0, kFF);
+                    for (int k = 0; k < t.width; ++k) native_quant_h(fmt, ff[k], hidden[k]);
+                    native_down_rows(fmt, t.blob, h, t.width, out, 0, N);
+                }, &work);
+                return ms_since(begin);
+            });
+        }
         ms_host_tables += ms_since(th1);
         // (the entries' last index per expert, for releasing a staged blob's ring slot)
         std::vector<size_t> last_ent, ent_u(ents.size());
@@ -12593,6 +12734,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         const uint8_t* blob_dev = nullptr;
         size_t gi = 0;
+        bool second_in_pair = false;
         int dq = -1;   // FP16 path: the dequant slot of the current expert
         // Q4S (.strata): FWHT-128 + FP16 hi+lo activation split once per layer over all Sn tokens
 #if defined(STRATA_HAVE_Q4S)
@@ -12629,10 +12771,27 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         for (size_t j = 0; j < ents.size(); ++j) {
             const int32_t e = ents[j].e;
             const Grp& gp = grps[gi];
+
+            if (host_rows && gp.r0 == host_start) {
+                const auto begin = Clock::now();
+                cpu_time += host_work.get();
+                cpu_wait += ms_since(begin);
+                if (gp.nr != host_rows || cudaMemcpyAsync(m.Dm, host_out.data(), host_rows * N * sizeof(float),
+                                                          cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+                    err = "prefill: CPU expert output transfer failed";
+                    return false;
+                }
+                pt.mark(kPfCombine, cs);
+                moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
+                                d_u_w + gp.r0, gp.nu, lb.acc, cs);
+                ++gi;
+                j = gp.j1 - 1;
+                continue;
+            }
             if (j == 0 || ents[j - 1].e != e) {   // the next expert: staged ahead, waited for, its blob located
                 if (j > 0) ++u;
                 const size_t u1 = need_grp ? ent_u[gp.j1 - 1] + 1 : uniq.size();
-                while (staged < uniq.size() &&
+                while (staged < gpu_n &&
                        pending < max_pending &&
                        (stream_ahead || staged <= u + lookahead) &&
                        (staged < u1 || job_of[staged] < 0)) {
@@ -12708,7 +12867,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (fp16_l) {
                 pt.mark(kPfDequant, cs);
                 if (j == 0 || ents[j - 1].e != e) {   // the expert's FP16 matrices, once (run_impl's dequant)
-                    dq = (dq + 1) % DQ;
+                    dq = group_pair ? int(second_in_pair) : (dq + 1) % DQ;
                     if (lay.native) {
                         const auto& f = lay.fmt[(size_t) l];
                         constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
@@ -12729,11 +12888,48 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 // this entry's rows (group-relative offset o): FP16 inputs, gate/up, SwiGLU, down
                 const int64_t o = ents[j].r0 - gp.r0, nr = ents[j].nr;
                 gather_rows16(lb.mixed_h, d_row_tok + ents[j].r0, m.Xs + o * N, nr, N, cs);
-                pt.mark(kPfGemmGU, cs);
-                m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * kFF2, nr, kFF2, N);
-                swiglu_interleaved(m.GU + o * kFF2, m.Hh + o * kFF, nr, cs);
-                pt.mark(kPfGemmD, cs);
-                m.gemm.f16(m.Hh + o * kFF, m.dq_d[dq], m.Dm + o * N, nr, N, kFF);
+#ifdef STRATA_PAIR_CUBLAS
+                // The two dequant buffers bound group size. Keep FP32 output with
+                // equal-width strided GEMMs. Never pad beyond the scratch allocation.
+                if (group_pair && native_fp && !second_in_pair && j + 1 < gp.j1 &&
+                    cnt[e] == nr && cnt[ents[j+1].e] == ents[j+1].nr &&
+                    nr >= ents[j+1].nr && nr * 7 <= ents[j+1].nr * 8 && o + 2 * nr <= G &&
+                    m.dq_gu[1] > m.dq_gu[0] && m.dq_d[1] > m.dq_d[0]) {
+                    second_in_pair = true;
+                    continue;
+                }
+                if (second_in_pair) {
+                    const int width = ents[j - 1].nr;
+                    const auto base = o - width;
+                    if (width > nr && cudaMemsetAsync(m.Xs + (o + nr) * N, 0, (width - nr) * N * 2, cs) != cudaSuccess) {
+                        err = "prefill: padding grouped activations failed";
+                        return false;
+                    }
+                    auto grouped = [&](uint16_t** weights, const uint16_t* in, float* out, int cols, int inner) {
+                        const float alpha = 1, beta = 0;
+                        const auto stride = (uintptr_t(weights[1]) - uintptr_t(weights[0])) / sizeof(uint16_t);
+                        return cublasGemmStridedBatchedEx((cublasHandle_t)m.pair_blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                            cols, width, inner, &alpha, weights[0], CUDA_R_16F, inner, stride,
+                            in + base * inner, CUDA_R_16F, inner, (long long)width * inner,
+                            &beta, out + base * cols, CUDA_R_32F, cols, (long long)width * cols,
+                            2, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
+                    };
+                    pt.mark(kPfGemmGU, cs);
+                    if (!grouped(m.dq_gu, m.Xs, m.GU, kFF2, N)) { err = "prefill: grouped gate/up failed"; return false; }
+                    swiglu_interleaved(m.GU + base * kFF2, m.Hh + base * kFF, 2 * width, cs);
+                    pt.mark(kPfGemmD, cs);
+                    if (!grouped(m.dq_d, m.Hh, m.Dm, N, kFF)) { err = "prefill: grouped down failed"; return false; }
+                    ++gemm_pairs;
+                    second_in_pair = false;
+                } else
+#endif
+                {
+                    pt.mark(kPfGemmGU, cs);
+                    m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * kFF2, nr, kFF2, N);
+                    swiglu_interleaved(m.GU + o * kFF2, m.Hh + o * kFF, nr, cs);
+                    pt.mark(kPfGemmD, cs);
+                    m.gemm.f16(m.Hh + o * kFF, m.dq_d[dq], m.Dm + o * N, nr, N, kFF);
+                }
                 if (j + 1 < gp.j1) continue;
                 pt.mark(kPfCombine, cs);
                 moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0,
@@ -13482,6 +13678,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return false;
     }
     stats_.ms_total += ms_since(t_start);
+    if (packed_pair && (cpu_pair || group_pair))
+        std::fprintf(stderr, "strata pair compute: stage %d, cpu %d experts %d rows %.2f ms wait %.2f ms, grouped %d pairs\n",
+                     (int)depth, cpu_count, cpu_tokens, cpu_time, cpu_wait, gemm_pairs);
     if (paired) std::fprintf(stderr, "strata pair: stage %d, early DMA %lld, first segment %d\n",
                              (int) depth, (long long) early_dma, (int) supers.front().front().seg);
     std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB VRAM free before), "

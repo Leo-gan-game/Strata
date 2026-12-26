@@ -58,6 +58,42 @@ expert bytes from 18.53 to 35.85 GB per pair. Mean hand-off wait was
 2.36 ms. Keep packed mode on this configuration. This comparison changes
 scheduling and early copies together and does not isolate the early copies.
 
+## Packed CPU and GPU expert execution
+
+Keep STRATA_PAIR_PIPELINE unset. The following engine switches are independent
+experiments on a single packed two-image read with native FP16 expert execution.
+
+* STRATA_PREFILL_CPU_SHARE_BATCH=1 connects the existing decode pool to prefill.
+  STRATA_PAIR_CPU=1 then lets the pool process small pinned cache misses when
+  no slot is decoding. Only the selected activation rows cross to the host.
+  A layer hands off at most 16 experts of at most 32 rows each, 256 rows total.
+  The CPU tail uses the same weighted scatter as GPU groups.
+* STRATA_PAIR_GROUPED=1 groups similar row counts in each ready tier. CUDA uses
+  two existing dequantization slots and strided batched GEMMs for gate/up and down
+  with FP16 inputs and FP32 output. The smaller expert must fill at least 7/8 of
+  the larger width. Padding is zero and excluded from the scatter. Other entries
+  run singly. This is a bounded two-expert implementation, not an arbitrary-size
+  grouped kernel.
+* STRATA_PREFILL_TIMING=1 enables CUDA phase events. Compare runs with matching
+  instrumentation when attributing changes. The CPU work overlaps GPU work, so
+  CPU elapsed time should not be added to the GPU timeline.
+
+Check both stages for positive CPU expert and grouped pair counts in the
+"strata pair compute" lines. A CPU job uses the native quantized path and
+grouping may change reduction order. A successful image readback only checks
+inputs. Validate model outputs separately before a production rollout.
+
+### Packed run with timing
+
+The same 100 requests on the V100 configuration above completed in 285.33 s
+(9,024 output tokens, 50 verified pairs, no failed requests). The previous
+packed run took 285.63 s without phase events. The difference does not establish
+a speedup. Per pair the engine reported 14.11 GB streamed, 640 CPU expert
+assignments and 4,036 two-expert groups on average. Of 3,169 ms on the summed
+GPU timelines, dequantization accounted for 611 ms, copy waits for 513 ms and
+both GEMM phases for 539 ms. Event intervals include launch and host gaps.
+These measurements cover speed only.
+
 ## Offline checks
 
 Run from the repository root on Linux with a C++20 compiler and the server dependencies.
