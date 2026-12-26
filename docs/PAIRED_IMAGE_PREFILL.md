@@ -24,6 +24,10 @@ This experiment targets Qwen4 CUDA layer splits. It excludes pipelined slot
 groups, shared KV and direct-slot mode. Leave the flag unset on other backends.
 To disable pairing, unset STRATA_PAIR_IMAGES and restart the server.
 
+Set STRATA_PAIR_VERIFY=1 in the engine environment for a one-time readback check.
+The first joint pass compares the actual device rows of each segment to its host
+vectors before broadcast. The check synchronizes the stream and logs row counts only.
+
 ## Offline checks
 
 Run from the repository root on Linux with a C++20 compiler and the server dependencies.

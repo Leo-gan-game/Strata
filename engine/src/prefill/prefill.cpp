@@ -12112,6 +12112,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     };
     core::SessionState* ssp = ss_of(0);
     const bool multi = segs.size() > 1;
+    // Optional first-pair diagnostic, before model layers consume the vectors.
+    static std::atomic<bool> check_once{[] {
+        const char* v = std::getenv("STRATA_PAIR_VERIFY");
+        return v && std::strcmp(v, "1") == 0;
+    }()};
+    const bool checking = depth == 0 && segs.size() == 2 && segs[0].image_rows &&
+                          check_once.exchange(false);
+    int64_t checked_rows[2] = {};
     int64_t n = 0;                       // all the prompts' tokens
     for (const Seg& sg : segs) n += sg.n;
     const int64_t pos0 = segs[0].pos0;   // (only the progress line's)
@@ -12962,6 +12970,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                 err = "prefill: paired image upload failed";
                                 return false;
                             }
+                            if (checking) {
+                                std::vector<float> mirror(size_t(end - t) * N);
+                                const size_t bytes = mirror.size() * sizeof(float);
+                                if (cudaStreamSynchronize(cs) != cudaSuccess ||
+                                    cudaMemcpy(mirror.data(), m.emb + t * N, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    std::memcmp(mirror.data(), row, bytes) != 0) {
+                                    err = "prefill: paired image readback mismatch";
+                                    return false;
+                                }
+                                checked_rows[sub.seg] += end - t;
+                            }
                             t = end;
                         }
                     }
@@ -13454,6 +13473,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         std::fprintf(stderr, "strata prefill timing (layer-major): %lld tokens, GPU timeline %.0f ms:%s\n",
                      (long long) n, total, line.c_str());
+    }
+    if (checking) {
+        std::fprintf(stderr, "strata batch: BCOI GPU readback %lld/%lld rows verified\n",
+                     (long long) checked_rows[0], (long long) checked_rows[1]);
     }
     return true;
 }
