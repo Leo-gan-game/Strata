@@ -2394,9 +2394,14 @@ class StrataEngine:
             self.slot_cv.notify_all()
 
     def _pair_image(self, cancel, prompt):
-        """Find one identical token layout. Only reserve under the control-line lock."""
+        """Reserve matching followers under the control-line lock, respecting old engines."""
+        limit = len(self.slot_busy) if getattr(self, "info", {}).get("image_multi") == 1 else 2
+        limit = min(limit, COALESCE_TOKENS // len(prompt))
+        picked = []
         with self.slot_cv:
             for entry in self.wait_lens:
+                if len(picked) + 1 >= limit:
+                    break
                 if not entry[2] or entry[5]:
                     continue
                 request = entry[4]
@@ -2407,18 +2412,16 @@ class StrataEngine:
                     continue
                 slot = self.pick_slot(prompt)
                 if slot is None:
-                    return False
+                    break
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
                 self.slot_held[slot] = []
                 request._strata_preslot = slot
                 request._strata_co = True
-                path = other[1]
-                break
-            else:
-                return False
-        self._send(f"BCOI {slot} {path}")
-        return True
+                picked.append((slot, other[1]))
+        for slot, path in picked:
+            self._send(f"BCOI {slot} {path}")
+        return bool(picked)
 
     def _coalesce(self, cancel, lead_prompt):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
@@ -2676,7 +2679,7 @@ class StrataEngine:
         # Keep image candidates out of the text-only BCO queue. One image
         # encoder can prepare a second prompt while the first awaits admission.
         pair_image = bool(embeddings and os.environ.get("STRATA_PAIR_IMAGES") == "1"
-                          and self.info.get("image_pair") == 1 and self.batch in (2, 4)
+                          and self.info.get("image_pair") == 1 and self.batch >= 2
                           and self.slot_groups == 1 and not getattr(self, "muse_engine", False)
                           and not any(c.isspace() for c in str(embeddings))
                           and 3 <= len(prompt) <= COALESCE_TOKENS // 2)
@@ -2713,9 +2716,23 @@ class StrataEngine:
                 if pair_image and pre is None and not out and not getattr(cancel, "_strata_co", False):
                     # Bounded, opt-in wait only for an idle engine. Never delay
                     # a slot that is already decoding or a queued text request.
-                    end = time.monotonic() + min(1000, max(0, COALESCE_WAIT_MS)) / 1000
+                    # Single encoders may need more than a second to prepare a full offline batch.
+                    wait_ms = min(1000, max(0, COALESCE_WAIT_MS))
+                    if self.info.get("image_multi") == 1:
+                        raw = os.environ.get("STRATA_IMAGE_BATCH_WAIT_MS", "")
+                        if raw.isascii() and raw.isdigit() and len(raw) <= 5:
+                            wait_ms = min(10000, int(raw))
+                    end = time.monotonic() + wait_ms / 1000
+                    deadline = getattr(cancel, "_strata_queue_deadline", None)
+                    if deadline is not None:
+                        end = min(deadline, end)
                     with self.slot_cv:
-                        while not any(self.slot_busy) and not self.wait_lens and not cancel.is_set():
+                        goal = min(self.batch if self.info.get("image_multi") == 1 else 2,
+                                   COALESCE_TOKENS // len(prompt)) - 1
+                        while not any(self.slot_busy) and len(self.wait_lens) < goal and not cancel.is_set():
+                            if any(not e[2] or e[5] or getattr(e[4], "_strata_pair_input", (None,))[0] != prompt
+                                   for e in self.wait_lens):
+                                break
                             left_s = end - time.monotonic()
                             if left_s <= 0:
                                 break

@@ -21856,7 +21856,7 @@ int main(int argc, char** argv) {
                         strata::prefill::Prefill::pipe_setting(),
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
-                                       " image_pair=1 batch_groups=" + std::to_string(o.batch_groups) +
+                                       " image_pair=1 image_multi=1 batch_groups=" + std::to_string(o.batch_groups) +
 #ifdef STRATA_WITH_LOOP
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
                         loop_info_s.c_str());
@@ -22938,8 +22938,7 @@ int main(int argc, char** argv) {
             std::vector<int64_t> ids;
             std::shared_ptr<PairRows> image;
         };
-        int pair_slot = -1;
-        std::string pair_path;
+        std::vector<std::pair<int, std::string>> image_queue;
         std::vector<CoReq> co_pending, co_set;
         // A cancelled server-side reservation may never send BGEN. Bound the hold by both completed
         // windows and wall time: a stalled pipeline cannot count windows to expire its own hold.
@@ -26845,20 +26844,19 @@ int main(int argc, char** argv) {
                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                 continue;
             }
-            // BCOI carries only a follower file. Its tokens must be identical
-            // to the immediately following BGENI. Recheck them before reuse.
+            // Consecutive BCOI lines describe the followers of exactly one BGENI.
             if (line.rfind("BCOI ", 0) == 0) {
                 char* end = nullptr;
                 const long slot = std::strtol(line.c_str() + 5, &end, 10);
-                pair_slot = -1;
-                if (end != line.c_str() + 5 && *end == ' ' && end[1] && slot >= 0 && slot < long(bs.size())) {
-                    pair_slot = int(slot);
-                    pair_path = end + 1;
-                }
+                if (end != line.c_str() + 5 && *end == ' ' && end[1] && slot >= 0 && slot < long(bs.size()) &&
+                    image_queue.size() + 1 < bs.size() &&
+                    std::none_of(image_queue.begin(), image_queue.end(), [slot](const auto& c) { return c.first == slot; }))
+                    image_queue.emplace_back(int(slot), end + 1);
                 continue;
             }
-            const int follower = line.rfind("BGENI ", 0) == 0 ? pair_slot : -1;
-            pair_slot = -1;
+            decltype(image_queue) image_followers;
+            if (line.rfind("BGENI ", 0) == 0) image_followers.swap(image_queue);
+            else image_queue.clear();
             if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> <id,id,...>: kept for the next BGEN
                 CoReq cr;
                 char* e1 = nullptr;
@@ -27662,13 +27660,17 @@ int main(int argc, char** argv) {
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
             if (geni) {
                 co_set.clear();  // never mix text BCO with image admission
-                if (follower >= 0 && follower != admit_slot && admit_slot >= 0 && n >= 3 &&
-                    !req_imgs.empty() && !batch_direct_slot && !any_shared_kv() && !piped &&
-                    !bs[follower].active && !bs[follower].partial && o.prompt_cache > 0) {
+                size_t image_budget = 512u << 20;
+                for (const auto& [follower, pair_path] : image_followers) {
+                    if (follower == admit_slot || admit_slot < 0 || n < 3 || req_imgs.empty() ||
+                        batch_direct_slot || any_shared_kv() || piped || bs[follower].active ||
+                        bs[follower].partial || o.prompt_cache <= 0) continue;
+                    if (img_rows.size() > image_budget / sizeof(float)) break;
                     auto pair = std::make_shared<PairRows>();
-                    if (pair->load(pair_path, image_layout, ids, kImagePad, g.n_embd))
+                    if (pair->load(pair_path, image_layout, ids, kImagePad, g.n_embd)) {
+                        image_budget -= img_rows.size() * sizeof(float);
                         co_set.push_back({follower, ids, std::move(pair)});
-                    else
+                    } else
                         std::fprintf(stderr, "strata batch: BCOI declined (image layout or file)\n");
                 }
             }

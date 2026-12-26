@@ -12112,14 +12112,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     };
     core::SessionState* ssp = ss_of(0);
     const bool multi = segs.size() > 1;
-    // Optional first-pair diagnostic, before model layers consume the vectors.
+    // Optional first-batch diagnostic, before model layers consume the vectors.
     static std::atomic<bool> check_once{[] {
         const char* v = std::getenv("STRATA_PAIR_VERIFY");
         return v && std::strcmp(v, "1") == 0;
     }()};
-    const bool checking = depth == 0 && segs.size() == 2 && segs[0].image_rows &&
+    const bool checking = depth == 0 && multi && segs[0].image_rows &&
                           check_once.exchange(false);
-    int64_t checked_rows[2] = {};
+    std::vector<int64_t> checked_rows(checking ? segs.size() : 0);
     int64_t n = 0;                       // all the prompts' tokens
     for (const Seg& sg : segs) n += sg.n;
     const int64_t pos0 = segs[0].pos0;   // (only the progress line's)
@@ -13475,8 +13475,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                      (long long) n, total, line.c_str());
     }
     if (checking) {
-        std::fprintf(stderr, "strata batch: BCOI GPU readback %lld/%lld rows verified\n",
-                     (long long) checked_rows[0], (long long) checked_rows[1]);
+        std::string counts;
+        for (auto rows : checked_rows) {
+            if (!counts.empty()) counts += "/";
+            counts += std::to_string(rows);
+        }
+        std::fprintf(stderr, "strata batch: BCOI GPU readback %s rows verified\n", counts.c_str());
     }
     return true;
 }
