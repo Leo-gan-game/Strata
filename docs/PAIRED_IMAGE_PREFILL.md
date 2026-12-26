@@ -66,3 +66,16 @@ c++ -std=c++20 -Iengine/include engine/tests/core/image_pair_test.cpp -o "$tmp/c
 "$tmp/check" "$tmp/example.sve"
 (cd terminal && python3 -m unittest serve.test_paired_images serve.test_coalesce_cold_only serve.test_admit_order serve.test_admit_retry)
 ```
+
+## Serial image admission for a two-slot server
+
+Set STRATA_SERIAL_IMAGES=1 in the server environment and parallel to 2.
+Use a single batch group, STRATA_PARALLEL_SOLO=0 and STRATA_PAIR_IMAGES=0.
+This is a separate operating mode from joint prefill. Both slots accept text,
+preferring slot 1. Slot 0 alone accepts images. HTTP picture requests wait
+in arrival order at preparation and release the lane when the handler exits.
+The queue observes cancellation and the configured queue timeout. GET /status
+reports image_lane.active, queued and admitted. The lane controls concurrency,
+not GPU scheduling or preemption. Long text prefills can still delay images.
+The fixed slot policy targets the standard two-slot Strata batched backend.
+Other slot counts retain the standard slot picker with serial image admission.

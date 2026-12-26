@@ -2640,6 +2640,14 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
+        fixed_lanes = (self.batch == 2 and os.environ.get("STRATA_SERIAL_IMAGES") == "1"
+                       and not getattr(self, "muse_engine", False) and getattr(self, "slot_gs", 0) <= 1)
+        image_only_zero = fixed_lanes and bool(embeddings)
+        def choose_slot(prompt, patience):
+            if fixed_lanes:
+                return lane_slot(self.slot_busy, image_only_zero)
+            return self.pick_slot(prompt, patience_until=patience)
+
         has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
@@ -2678,7 +2686,8 @@ class StrataEngine:
         arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 else None
         # Keep image candidates out of the text-only BCO queue. One image
         # encoder can prepare a second prompt while the first awaits admission.
-        pair_image = bool(embeddings and os.environ.get("STRATA_PAIR_IMAGES") == "1"
+        pair_image = bool(embeddings and os.environ.get("STRATA_SERIAL_IMAGES") != "1"
+                          and os.environ.get("STRATA_PAIR_IMAGES") == "1"
                           and self.info.get("image_pair") == 1 and self.batch >= 2
                           and self.slot_groups == 1 and not getattr(self, "muse_engine", False)
                           and not any(c.isspace() for c in str(embeddings))
@@ -2765,6 +2774,8 @@ class StrataEngine:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
                     solo = alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))
+                if fixed_lanes:
+                    solo = False
                 if solo:
                     arrival = None   # a promotion from solo is a continuation
                     if getattr(self, "inkling_engine", False) and self.batch:
@@ -2871,7 +2882,7 @@ class StrataEngine:
                                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                             patience = pick_t0 + self.OWN_SLOT_WAIT_S
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt, patience_until=patience)
+                                slot = choose_slot(prompt, patience)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
@@ -2885,7 +2896,7 @@ class StrataEngine:
                                 if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
                                     admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                     self.admitting += 1
-                                if arrival is not None:
+                                if arrival is not None and not image_only_zero:
                                     # Keep first admissions in order while they give back the control lines.
                                     self._slot_waiters[cancel] = [len(prompt), arrival, True, None, cancel, False]
                             if holding:
@@ -2893,7 +2904,7 @@ class StrataEngine:
                                 self.ctl.release()
                                 holding = False
                             with self.slot_cv:
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if choose_slot(prompt, patience) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
                                         # the stall check of #1317 only watches a request on the control lines; one
                                         # waiting here is covered by looking for a slot nobody owns, and by saying so
@@ -2904,7 +2915,7 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt, patience_until=patience) is None:
+                                if choose_slot(prompt, patience) is None:
                                     wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
                                     self.slot_cv.wait(timeout=min(1.0, max(0, wait_remaining)))
                             if cancel.is_set():
@@ -2957,11 +2968,13 @@ class StrataEngine:
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    if fixed_lanes:
+                        print(f"[strata] lane slot={slot} image={int(image_only_zero)}", flush=True)
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
                     if pair_image and not out and not getattr(cancel, "_strata_co", False):
                         self._pair_image(cancel, prompt)
-                    if COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False):
+                    if not fixed_lanes and COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False):
                         self._coalesce(cancel, prompt)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
@@ -5605,6 +5618,54 @@ class RawCompletionParser:
         return []
 
 
+def lane_slot(busy, image):
+    """Two-slot policy: keep slot zero available for images whenever possible."""
+    if not image and not busy[1]:
+        return 1
+    return None if busy[0] else 0
+
+
+class ImageLane:
+    """One FIFO per server. Only HTTP generation calls with pictures enter."""
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.waiters = collections.deque()
+        self.owner = None
+        self.admitted = 0
+
+    def enter(self, cancel, timeout):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self.cv:
+            if self.owner is cancel:
+                return
+            self.waiters.append(cancel)
+            try:
+                while True:
+                    if cancel.is_set():
+                        raise ClientGone()
+                    if self.owner is None and self.waiters[0] is cancel:
+                        self.owner = cancel
+                        self.admitted += 1
+                        return
+                    left = None if deadline is None else deadline - time.monotonic()
+                    if left is not None and left <= 0:
+                        raise QueueWaitExpired("waiting for the image slot timed out")
+                    self.cv.wait(0.1 if left is None else min(left, 0.1))
+            finally:
+                self.waiters.remove(cancel)
+                self.cv.notify_all()
+
+    def leave(self, cancel):
+        with self.cv:
+            if self.owner is cancel:
+                self.owner = None
+                self.cv.notify_all()
+
+    def status(self):
+        with self.cv:
+            return dict(active=int(self.owner is not None), queued=len(self.waiters), admitted=self.admitted)
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -5688,6 +5749,7 @@ class Service:
         self.queue_timeouts = 0
         self.client_disconnect_cancels = 0
         self.draining = False
+        self.image_lane = ImageLane() if os.environ.get("STRATA_SERIAL_IMAGES") == "1" else None
         self.active_cancels: set[threading.Event] = set()
         # #332: the API request monitor (/api-monitor) keeps the last 100 requests' prompts and answers in memory,
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
@@ -7374,6 +7436,9 @@ class Service:
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
+        lane = getattr(self, "image_lane", None)
+        if images and lane is not None and cancel is not None and hasattr(cancel, "_strata_key"):
+            lane.enter(cancel, self.queue_timeout_s)
         had_images = bool(images)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
@@ -9769,6 +9834,8 @@ def make_handler(svc: Service):
                         snapshot["instance"]["launch_attestation"] = svc.launch_attestation
                     snapshot["rates"]["output_tokens_server_counter"] = output_counter
                     snapshot["work"]["requests_omitted"] = max(0, len(active) - 50)
+                    if getattr(svc, "image_lane", None) is not None:
+                        snapshot["work"]["image_lane"] = svc.image_lane.status()
                     snapshot["work"].update(max_queue=svc.max_queue, queue_timeout_s=svc.queue_timeout_s,
                                             queue_timeouts=queue_timeouts,
                                             client_disconnect_cancels=client_disconnect_cancels,
@@ -9948,6 +10015,8 @@ def make_handler(svc: Service):
                     return
                 with svc.status_lock:
                     s = dict(svc.status)
+                if getattr(svc, "image_lane", None) is not None:
+                    s["image_lane"] = svc.image_lane.status()
                 now = time.time()
                 if s.get("busy"):
                     s["elapsed_s"] = round(now - s["started"], 1)
@@ -10243,6 +10312,9 @@ def make_handler(svc: Service):
                 self._json(500, responses_error_body(message, "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": message}})
             finally:
+                lane = getattr(svc, "image_lane", None)
+                if lane is not None and self.cancel_event is not None:
+                    lane.leave(self.cancel_event)
                 if reserved:
                     svc.release_inference()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
