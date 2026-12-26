@@ -1,12 +1,12 @@
 # Paired image prefill (experimental)
 
-Use a matching server and engine, one resident vision encoder, two inference slots,
+Use a matching server and engine, one resident vision encoder, two or four inference slots,
 one batch group and a prompt cache. Set STRATA_PAIR_IMAGES=1 in the **server process**
 environment. STRATA_COALESCE_WAIT_MS optionally lets an idle engine wait up to
 1000 ms for a second request. It defaults to zero. Keep it at zero for interactive use.
 STRATA_COALESCE_TOKENS limits the combined token count. No change to the HTTP API.
 
-The server only pairs identical token sequences with different or identical image
+Each pass pairs at most two requests, even with four slots. The server only pairs identical token sequences with different or identical image
 payloads. BCOI <slot> <file> supplies a second SVE file for the immediately following
 BGENI. The engine checks record dimensions and image-pad locations so both inputs
 can use the same device position table. Each segment has its own image rows and

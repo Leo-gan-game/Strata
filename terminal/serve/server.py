@@ -2676,7 +2676,7 @@ class StrataEngine:
         # Keep image candidates out of the text-only BCO queue. One image
         # encoder can prepare a second prompt while the first awaits admission.
         pair_image = bool(embeddings and os.environ.get("STRATA_PAIR_IMAGES") == "1"
-                          and self.info.get("image_pair") == 1 and self.batch == 2
+                          and self.info.get("image_pair") == 1 and self.batch in (2, 4)
                           and self.slot_groups == 1 and not getattr(self, "muse_engine", False)
                           and not any(c.isspace() for c in str(embeddings))
                           and 3 <= len(prompt) <= COALESCE_TOKENS // 2)

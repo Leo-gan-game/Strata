@@ -44,6 +44,12 @@ class PairTest(unittest.TestCase):
 
 class ProtocolTest(unittest.TestCase):
     def test_two_admissions(self):
+        self.run_pair(2)
+
+    def test_four_slots(self):
+        self.run_pair(4)
+
+    def run_pair(self, slots):
         import concurrent.futures
         import os
         from unittest.mock import patch
@@ -60,7 +66,7 @@ class ProtocolTest(unittest.TestCase):
 ''' + marker)
         with patch.object(suite, "FAKE_BATCH", fake), patch.object(server, "COALESCE_WAIT_MS", 500), \
                 patch.dict(os.environ, STRATA_PAIR_IMAGES="1"):
-            case.start(2, slot_cache=True)
+            case.start(slots, slot_cache=True)
             eng = case.engine
 
             def send(k):
