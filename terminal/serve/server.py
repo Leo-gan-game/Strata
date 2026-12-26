@@ -2393,6 +2393,33 @@ class StrataEngine:
             self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
 
+    def _pair_image(self, cancel, prompt):
+        """Find one identical token layout. Only reserve under the control-line lock."""
+        with self.slot_cv:
+            for entry in self.wait_lens:
+                if not entry[2] or entry[5]:
+                    continue
+                request = entry[4]
+                other = getattr(request, "_strata_pair_input", None)
+                if (not other or request is cancel or request.is_set() or
+                        getattr(request, "_strata_preslot", None) is not None or
+                        getattr(request, "_strata_co", False) or other[0] != prompt):
+                    continue
+                slot = self.pick_slot(prompt)
+                if slot is None:
+                    return False
+                self.slot_busy[slot] = True
+                self.slot_claims.add(slot)
+                self.slot_held[slot] = []
+                request._strata_preslot = slot
+                request._strata_co = True
+                path = other[1]
+                break
+            else:
+                return False
+        self._send(f"BCOI {slot} {path}")
+        return True
+
     def _coalesce(self, cancel, lead_prompt):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
@@ -2646,6 +2673,15 @@ class StrataEngine:
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
         yielded_legs = []    # prompt reads that gave way before producing output
         arrival = time.monotonic() if ADMIT_SHORT_FIRST > 0 else None
+        # Keep image candidates out of the text-only BCO queue. One image
+        # encoder can prepare a second prompt while the first awaits admission.
+        pair_image = bool(embeddings and os.environ.get("STRATA_PAIR_IMAGES") == "1"
+                          and self.info.get("image_pair") == 1 and self.batch == 2
+                          and self.slot_groups == 1 and not getattr(self, "muse_engine", False)
+                          and not any(c.isspace() for c in str(embeddings))
+                          and 3 <= len(prompt) <= COALESCE_TOKENS // 2)
+        if pair_image:
+            cancel._strata_pair_input = (prompt, str(embeddings))
         ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
                                            prompt=prompt if (COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False)) else None)
         if not ok:
@@ -2674,6 +2710,16 @@ class StrataEngine:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
+                if pair_image and pre is None and not out and not getattr(cancel, "_strata_co", False):
+                    # Bounded, opt-in wait only for an idle engine. Never delay
+                    # a slot that is already decoding or a queued text request.
+                    end = time.monotonic() + min(1000, max(0, COALESCE_WAIT_MS)) / 1000
+                    with self.slot_cv:
+                        while not any(self.slot_busy) and not self.wait_lens and not cancel.is_set():
+                            left_s = end - time.monotonic()
+                            if left_s <= 0:
+                                break
+                            self.slot_cv.wait(min(left_s, 0.01))
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
                 if has_muse_images:
@@ -2896,6 +2942,8 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
+                    if pair_image and not out and not getattr(cancel, "_strata_co", False):
+                        self._pair_image(cancel, prompt)
                     if COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False):
                         self._coalesce(cancel, prompt)
                     self.progress, self.progress_ms, self.reused = None, 0, 0

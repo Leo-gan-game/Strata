@@ -100,6 +100,7 @@
 #include "strata/core/slot_gdn_vmm.hpp"
 #include "strata/core/slot_kv_vmm.hpp"
 #include "strata/core/co_read.hpp"
+#include "strata/core/image_pair.hpp"
 #include "strata/program/slot_slim.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -21855,7 +21856,7 @@ int main(int argc, char** argv) {
                         strata::prefill::Prefill::pipe_setting(),
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0) +
-                                       " batch_groups=" + std::to_string(o.batch_groups) +
+                                       " image_pair=1 batch_groups=" + std::to_string(o.batch_groups) +
 #ifdef STRATA_WITH_LOOP
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
                         loop_info_s.c_str());
@@ -22214,6 +22215,8 @@ int main(int argc, char** argv) {
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
+        using PairRows = strata::core::ImagePairRows;
+        std::vector<PairRows::Grid> image_layout;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
         // ---- #533: VRAM <reserve_mib>, between requests, only with --vram-elastic.  It shrinks the expert cache
@@ -22533,6 +22536,7 @@ int main(int argc, char** argv) {
             bool shared_kv_release_pending = false; ///< pmtp: release shared KV pages after pmtp_settle() syncs vk.stream()
             bool pad_ready = false;         ///< idle slot's sampler has been reset to plain greedy, with no bias
             bool pad_bias_free = false;     ///< verifier slot has no allocated logit bias; safe to reset on host
+            std::shared_ptr<PairRows> paired_image;
             bool co_pending = false;        ///< a co-read follower still waiting for its BGEN
             int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
             Clock::time_point co_until_time{};
@@ -22929,7 +22933,13 @@ int main(int argc, char** argv) {
         // the SAME layer-major pass as the next BGEN's prompt into the named idle slots' sessions (the experts a layer
         // streams are shared), so their own admissions find the prompt in the slot and read nothing.  BCOK <slot> <tokens>
         // says a slot holds its prompt; a declined or failed co-read says nothing and costs nothing.
-        struct CoReq { int slot = -1; std::vector<int64_t> ids; };
+        struct CoReq {
+            int slot = -1;
+            std::vector<int64_t> ids;
+            std::shared_ptr<PairRows> image;
+        };
+        int pair_slot = -1;
+        std::string pair_path;
         std::vector<CoReq> co_pending, co_set;
         // A cancelled server-side reservation may never send BGEN. Bound the hold by both completed
         // windows and wall time: a stalled pipeline cannot count windows to expire its own hold.
@@ -26835,6 +26845,20 @@ int main(int argc, char** argv) {
                 if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
                 continue;
             }
+            // BCOI carries only a follower file. Its tokens must be identical
+            // to the immediately following BGENI. Recheck them before reuse.
+            if (line.rfind("BCOI ", 0) == 0) {
+                char* end = nullptr;
+                const long slot = std::strtol(line.c_str() + 5, &end, 10);
+                pair_slot = -1;
+                if (end != line.c_str() + 5 && *end == ' ' && end[1] && slot >= 0 && slot < long(bs.size())) {
+                    pair_slot = int(slot);
+                    pair_path = end + 1;
+                }
+                continue;
+            }
+            const int follower = line.rfind("BGENI ", 0) == 0 ? pair_slot : -1;
+            pair_slot = -1;
             if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> <id,id,...>: kept for the next BGEN
                 CoReq cr;
                 char* e1 = nullptr;
@@ -27557,6 +27581,7 @@ int main(int argc, char** argv) {
                     struct Img { int64_t n, nx, ny; size_t off; };
                     std::vector<Img> imgs;
                     img_rows.clear();
+                    image_layout.clear();
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
                     if (!f) ve = "cannot open " + emb_path;
                     while (f && ve.empty()) {
@@ -27573,6 +27598,7 @@ int main(int argc, char** argv) {
                         img_rows.resize(off + cnt);
                         if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
                         imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+                        image_layout.push_back({hdr[1], hdr[2], hdr[3]});
                     }
                     if (f) std::fclose(f);
                     int64_t p = 0, i = 0;
@@ -27634,6 +27660,18 @@ int main(int argc, char** argv) {
                 mrope_identity = !geni;
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
+            if (geni) {
+                co_set.clear();  // never mix text BCO with image admission
+                if (follower >= 0 && follower != admit_slot && admit_slot >= 0 && n >= 3 &&
+                    !req_imgs.empty() && !batch_direct_slot && !any_shared_kv() && !piped &&
+                    !bs[follower].active && !bs[follower].partial && o.prompt_cache > 0) {
+                    auto pair = std::make_shared<PairRows>();
+                    if (pair->load(pair_path, image_layout, ids, kImagePad, g.n_embd))
+                        co_set.push_back({follower, ids, std::move(pair)});
+                    else
+                        std::fprintf(stderr, "strata batch: BCOI declined (image layout or file)\n");
+                }
+            }
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
@@ -27896,7 +27934,7 @@ int main(int argc, char** argv) {
                     // takes the main layers' cells, so the main drafter would keep another conversation's below it)
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
-                    if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
+                    if (sl.paired_image || sl.cvec != want_cvec || !(idle_source || active_source)) continue;
                     if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
                         slot_source = b;
                         slot_tokens = (int64_t) sl.ids.size();
@@ -27909,6 +27947,21 @@ int main(int argc, char** argv) {
                             slot_ck = &c;
                         }
                 }
+            // Image pads alone cannot identify a cached prompt. Only consume the
+            // designated slot after checking its entire grid, row bytes and prefix.
+            bool paired_hit = false;
+            if (geni && admit_slot >= 0 && !batch_direct_slot && !req_imgs.empty()) {
+                BSlot& sl = bs[admit_slot];
+                if (sl.cached && !sl.active && !sl.tainted && sl.img && sl.paired_image && sl.cvec == want_cvec &&
+                    int64_t(sl.ids.size()) == n - 1 && n - 1 > resume &&
+                    std::equal(sl.ids.begin(), sl.ids.end(), ids.begin()) &&
+                    sl.paired_image->matches(image_layout, img_rows)) {
+                    slot_source = admit_slot;
+                    slot_tokens = n - 1;
+                    paired_hit = true;
+                }
+                if (!paired_hit && sl.paired_image) sl.cached = false;
+            }
             // #2228: a checkpoint or the live state whose TOKENS this prompt starts with, deeper than what is reused, but
             // whose pictures differ (a picture is its grid and the hash of its embeddings: an image encoded again with
             // other bits - another encoder start, a CPU encoder that is not bit-reproducible - no longer matches).  The
@@ -28984,7 +29037,14 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata batch: slot %d: the chain was trimmed to its budget (%zu -> "
                                                  "%zu checkpoint(s))\n", slot_source, chain_before, checks.size());
                     }
-                    live_imgs.clear();
+                    if (paired_hit) {
+                        bs[slot_source].cached = false;
+                        bs[slot_source].paired_image.reset();
+                        live_imgs = imgs_below(req_imgs, slot_tokens);
+                        std::fprintf(stderr, "strata batch: BCOI verified slot %d, %lld tokens\n",
+                                     slot_source, (long long) slot_tokens);
+                    }
+                    else live_imgs.clear();
                     resume = slot_tokens;
                     from_live = true;
                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
@@ -30608,6 +30668,7 @@ int main(int argc, char** argv) {
                     lead.tokens = ids.data() + q;
                     lead.n = r - q;
                     lead.pos0 = q;
+                    if (geni) lead.image_rows = row_ptr.data() + q;
                     segs.push_back(lead);
                     // Protect the whole pass independently of BSlot resets and pending-cache timeouts.
                     const auto used = strata::core::co_read_followers(co_set, bs, admit_slot);
@@ -30615,6 +30676,7 @@ int main(int argc, char** argv) {
                         const CoReq& c = *follower;
                         PSeg sg;
                         sg.tokens = c.ids.data();
+                        if (c.image) sg.image_rows = c.image->rows.data();
                         sg.n = (int64_t) c.ids.size() - 1;   // (the last token goes through the slot's own first window)
                         sg.pos0 = 0;
                         for (size_t k = 0; k < bslot_ss.size(); ++k) sg.stage_ss.push_back(bslot_ss[k][(size_t) c.slot].get());
@@ -30754,6 +30816,8 @@ int main(int argc, char** argv) {
                         BSlot& sl = bs[(size_t) c->slot];
                         sl = BSlot{};
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
+                        sl.paired_image = c->image;
+                        sl.img = bool(c->image);
                         sl.cached = true;
                         sl.cached_tick = ++slot_cache_clock;
                         sl.co_pending = true;
@@ -30811,10 +30875,10 @@ int main(int argc, char** argv) {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
                     if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
-                    if (!co_set.empty() && !co_tried && !co_suffix_done && admit_slot >= 0 && req_imgs.empty() &&
+                    if (!co_set.empty() && !co_tried && !co_suffix_done && admit_slot >= 0 && (req_imgs.empty() || co_set.front().image) &&
                         !(co_lcp_cut > 0 && r <= co_lcp_cut)) {
                         co_tried = true;
-                        const int sb_rc = suffix_batch_co_run(q, r, e);
+                        const int sb_rc = geni ? 0 : suffix_batch_co_run(q, r, e);
                         if (sb_rc > 0) run_ok = true;
                         else if (sb_rc < 0) run_ok = false;
                         else {

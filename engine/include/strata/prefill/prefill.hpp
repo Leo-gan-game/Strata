@@ -405,6 +405,7 @@ public:
         int64_t n = 0;
         int64_t pos0 = 0;
         std::vector<core::SessionState*> stage_ss;
+        const float* const* image_rows = nullptr;  // relative to tokens, valid until run_multi returns
     };
     /// Several prompts in ONE layer-major pass (the streamed experts of a layer are read once for all of them).  Each
     /// prompt fills its own sessions; `on_chunk` / `on_stage_chunk` report the FIRST prompt only.  Returns false with `err`

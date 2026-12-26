@@ -10985,7 +10985,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
         why = "a layer split whose PLE layer is not in the first stage";
         return 0;
     }
-    if (embd_rows != nullptr && (split || has_img)) { why = "an image prompt"; return 0; }
+    if (!lm_force_ && embd_rows != nullptr && (split || has_img)) { why = "an image prompt"; return 0; }
     // features of run_impl this walk does not carry: KVA's approximate late layers (a prompt that wants them takes the chunk-major path, which has it).
     // The DFlash2 drafter's prompt taps it carries for one stage and one prompt (DF-08: lm_run taps a layer's completed output when the next layer starts)
     if (!tap_layers_.empty() && (split || !on_taps || tap_cap_ <= 0)) { why = "the DFlash2 drafter's prompt taps on a layer split"; return 0; }
@@ -11319,7 +11319,13 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     }
 #endif
     int64_t total = 0;
-    for (const Seg& sg : segs) total += sg.n;
+    for (const Seg& sg : segs) {
+        if ((sg.image_rows != nullptr) != (embd_rows != nullptr)) {
+            err = "prefill: multi-prompt read declined (missing per-segment image table)";
+            return false;
+        }
+        total += sg.n;
+    }
     std::string why;
     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
     if (impl_->ss == nullptr || impl_->ss->meta_only) { err = "prefill: cannot run on a metadata-only session"; return false; }
@@ -12944,6 +12950,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                     for (int64_t t = 0; !batched && t < T; ++t)
                         if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, cs, err)) return false;
+                    // Keep the original pad ids for PLE. Replace their input vectors
+                    // after the text gather, on the same stream, before broadcast.
+                    if (sgm.image_rows) {
+                        for (int64_t t = 0; t < T;) {
+                            const float* row = sgm.image_rows[c0 + t];
+                            if (!row) { ++t; continue; }
+                            int64_t end = t + 1;
+                            while (end < T && sgm.image_rows[c0 + end] == row + (end - t) * N) ++end;
+                            if (m.up_ring.h2d(m.emb + t * N, row, size_t(end - t) * N * sizeof(float), cs) != cudaSuccess) {
+                                err = "prefill: paired image upload failed";
+                                return false;
+                            }
+                            t = end;
+                        }
+                    }
                     gr_broadcast(m.emb, m.R, T, cs);
                     if (ple_on && !ple_next.valid())
                         ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, gi, b = ple_buf] {
