@@ -11298,6 +11298,14 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
 // prompt ("segment") with its own sessions; a layer's attention halves run per sub-chunk against that segment's
 // session (GDN / QSA / PLE state), and the layer's experts are staged ONCE for every sub-chunk of the super-chunk -
 // the streamed experts cost is shared by the prompts.  A single segment with no sessions given is exactly the usual run.
+static bool pair_pipeline_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_PAIR_PIPELINE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
 bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     err.clear();
     if (segs.empty()) { err = "prefill: no prompt"; return false; }
@@ -11344,6 +11352,9 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     }
     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;
     struct ForceOff { Prefill* h; ~ForceOff() { for (Prefill* q = h; q != nullptr; q = q->next_) q->lm_force_ = false; } } force_off{this};
+    // One prompt per hand-off. Size both stages for the larger prompt only.
+    if (next_ && !next_->next_ && segs.size() == 2 && embd_rows && pair_pipeline_enabled())
+        total = std::max(segs[0].n, segs[1].n);
     if (lm_prepare_chain(total, why, embd_rows != nullptr) <= 0) { err = "prefill: multi-prompt read declined: " + why; return false; }
     bool ok = lm_run(segs, 0, nullptr, err);
     std::string drain_err;
@@ -12112,6 +12123,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     };
     core::SessionState* ssp = ss_of(0);
     const bool multi = segs.size() > 1;
+    const bool paired = segs.size() == 2 && segs[0].image_rows && segs[1].image_rows &&
+                        ((depth == 0 && next_ && !next_->next_) || (depth == 1 && !next_ && given_super)) &&
+                        pair_pipeline_enabled();
+    int64_t early_dma = 0;
     // Optional first-pair diagnostic, before model layers consume the vectors.
     static std::atomic<bool> check_once{[] {
         const char* v = std::getenv("STRATA_PAIR_VERIFY");
@@ -12168,7 +12183,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         for (size_t si = 0; si < segs.size(); ++si)
             for (int64_t p0s = 0; p0s < segs[si].n; p0s += S) {
                 const int64_t piece = std::min(S, segs[si].n - p0s);
-                if (!cur.empty() && cur_rows + piece > S) {
+                if (!cur.empty() && (paired || cur_rows + piece > S)) {
                     supers_own.push_back(std::move(cur));
                     cur.clear();
                     cur_rows = 0;
@@ -12439,6 +12454,55 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int stage_n = m.ring > 0 ? std::min(m.ring, want_stage) : (need_grp ? STAGE_GRP : STAGE);
         const int max_grp_exps = q4s_l ? kQ4sLmGroupMax : MMQ_GROUP;
         const int max_grp_staged = strata::core::lm_max_grp_staged(max_grp_exps, stage_n);
+        int stage_next = 0;
+        auto stage_one = [&](size_t u) -> bool {
+            const int32_t e = uniq[u];
+            if (resident(e)) return true;
+            if (m.src == nullptr) { err = "prefill (layer-major): an expert is neither resident nor in a source"; return false; }
+            const int sl = stage_next;
+            stage_next = (stage_next + 1) % stage_n;
+            const auto tq = Clock::now();
+            const bool pinned = m.src->pinned(l, e);
+            const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
+            if (pinned && !b) { err = "prefill (layer-major): expert source has no blob"; return false; }
+            const size_t bb = expert_blob_bytes(l, e);
+            m.pp_tracker.note_stg_slot(sl);
+            if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+            if (pinned) {
+                cudaMemcpyAsync(m.stage_dev[sl], b, bb, cudaMemcpyHostToDevice, m.copy);
+                ++stats_.experts_dma;
+            } else {
+                if (job_of[u] < 0) { err = "prefill (layer-major): unpinned expert has no stager job"; return false; }
+                m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
+                const uint8_t* hb = m.stager->wait(job_of[u]);
+                if (hb == nullptr) { err = "prefill (layer-major): stager wait returned null buffer"; return false; }
+                cudaMemcpyAsync(m.stage_dev[sl], hb, bb, cudaMemcpyHostToDevice, m.copy);
+                m.stager->issued_one(job_of[u], m.copy);
+            }
+            cudaEventRecord(m.copied[sl], m.copy);
+            m.stage_live[sl] = true;
+            stage_of[u] = sl;
+            stats_.ms_experts_host += ms_since(tq);
+            ++stats_.experts_streamed;
+            ++lm_streamed;
+            lm_bytes += (uint64_t) bb;
+            return true;
+        };
+        const size_t mmq_gub = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N);
+        const size_t mmq_db = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
+        const bool stream_ahead = stream_ahead_enabled();
+        const size_t lookahead = (size_t) strata::core::lm_lookahead(need_grp, stage_n, max_grp_staged);
+        const size_t max_pending = (size_t) stage_n;
+        size_t staged = 0, pending = 0, u = 0;
+        // Start routed, pinned FP16 transfers while building the host CSR. Keep the
+        // same ring cursor and event ownership. Never wait for a stager job here.
+        if (paired && fp16_l && pf_on) {
+            while (staged < uniq.size() && pending < max_pending && job_of[staged] < 0 &&
+                   (stream_ahead || staged <= lookahead)) {
+                if (!stage_one(staged)) return false;
+                if (stage_of[staged++] >= 0) { ++pending; ++early_dma; }
+            }
+        }
         struct Entry { int32_t e, r0, nr; };
         std::vector<Entry> ents;
         for (int32_t e : uniq)
@@ -12527,46 +12591,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             else last_ent.back() = j;
             ent_u[j] = last_ent.size() - 1;
         }
-        int stage_next = 0;
-        auto stage_one = [&](size_t u) -> bool {
-            const int32_t e = uniq[u];
-            if (resident(e)) return true;
-            if (m.src == nullptr) { err = "prefill (layer-major): an expert is neither resident nor in a source"; return false; }
-            const int sl = stage_next;
-            stage_next = (stage_next + 1) % stage_n;
-            const auto tq = Clock::now();
-            const bool pinned = m.src->pinned(l, e);
-            const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
-            if (pinned && !b) { err = "prefill (layer-major): expert source has no blob"; return false; }
-            const size_t bb = expert_blob_bytes(l, e);
-            m.pp_tracker.note_stg_slot(sl);
-            if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-            if (pinned) {
-                cudaMemcpyAsync(m.stage_dev[sl], b, bb, cudaMemcpyHostToDevice, m.copy);
-                ++stats_.experts_dma;
-            } else {
-                if (job_of[u] < 0) { err = "prefill (layer-major): unpinned expert has no stager job"; return false; }
-                m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
-                const uint8_t* hb = m.stager->wait(job_of[u]);
-                if (hb == nullptr) { err = "prefill (layer-major): stager wait returned null buffer"; return false; }
-                cudaMemcpyAsync(m.stage_dev[sl], hb, bb, cudaMemcpyHostToDevice, m.copy);
-                m.stager->issued_one(job_of[u], m.copy);
-            }
-            cudaEventRecord(m.copied[sl], m.copy);
-            m.stage_live[sl] = true;
-            stage_of[u] = sl;
-            stats_.ms_experts_host += ms_since(tq);
-            ++stats_.experts_streamed;
-            ++lm_streamed;
-            lm_bytes += (uint64_t) bb;
-            return true;
-        };
-        const size_t mmq_gub = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N);
-        const size_t mmq_db = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
-        const bool stream_ahead = stream_ahead_enabled();
-        const size_t lookahead = (size_t) strata::core::lm_lookahead(need_grp, stage_n, max_grp_staged);
-        const size_t max_pending = (size_t) stage_n;
-        size_t staged = 0, pending = 0, u = 0;
         const uint8_t* blob_dev = nullptr;
         size_t gi = 0;
         int dq = -1;   // FP16 path: the dequant slot of the current expert
@@ -12866,6 +12890,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     }
 #endif
     for (size_t sci = 0; sci < supers.size(); ++sci) {
+        const auto super_start = Clock::now();
         const std::vector<LmSub>& subs = supers[sci];
         int64_t Sn = 0;
         for (const LmSub& sb : subs) Sn = std::max(Sn, sb.t0 + sb.T);
@@ -13014,7 +13039,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     // the per-layer download) once the next stage has finished the previous super-chunk
                     stats_.tokens += T;
                     ++stats_.chunks;
-                    if (c == 0 && next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+                    if (c == 0 && next_run_.valid()) {
+                        const auto fence = Clock::now();
+                        if (!next_run_.get()) { err = next_err_; return false; }
+                        if (paired) std::fprintf(stderr, "strata pair: second pass %.2f ms, handoff wait %.2f ms\n",
+                            std::chrono::duration<double, std::milli>(fence - super_start).count(), ms_since(fence));
+                    }
                     cudaEventRecord(lb.ev_done[c & 1], cs);
                     cudaStreamWaitEvent(m.copy, lb.ev_done[c & 1], 0);
                     if (cudaMemcpyAsync(next_->impl_->lm.R_host + (size_t) t0 * D, m.R, (size_t) T * D * 4,
@@ -13452,6 +13482,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return false;
     }
     stats_.ms_total += ms_since(t_start);
+    if (paired) std::fprintf(stderr, "strata pair: stage %d, early DMA %lld, first segment %d\n",
+                             (int) depth, (long long) early_dma, (int) supers.front().front().seg);
     std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB VRAM free before), "
                          "%lld expert blobs streamed (%.1f MB), %lld resident, %lld expert groups (%lld on the FP16 path, %lld fused); %.0f ms (host: "
                          "enqueueing the attention halves %.0f, the experts %.0f: waiting for the attention halves "

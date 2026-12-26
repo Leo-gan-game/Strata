@@ -28,6 +28,36 @@ Set STRATA_PAIR_VERIFY=1 in the engine environment for a one-time readback check
 The first joint pass compares the actual device rows of each segment to its host
 vectors before broadcast. The check synchronizes the stream and logs row counts only.
 
+## Two-stage hand-off
+
+With paired images enabled, set STRATA_PAIR_PIPELINE=1 in the engine environment
+to try one prompt per hand-off on a two-stage layer split. Keep a single vision
+encoder. Both slots still share admission and verification. The stages allocate
+scratch for the larger prompt, rounding to the engine chunk size. Smaller memory
+budgets may split a prompt again. Stage 0 can process the second prompt while
+stage 1 finishes the first. The existing future fences reuse of the hand-off buffer.
+
+For FP16 experts with layer prefetch enabled, enqueue routed pinned copies before
+building host group tables. The existing copy ring bounds outstanding transfers.
+The early pass stops at the first CPU staging job. A zero early DMA count means
+no eligible transfers started early on that pass.
+
+Compare total wall time on the same inputs, including both outputs. Check the
+verified slot count, hand-off waits, and sum the streamed MB across all stages
+per pair. Separate hand-offs can require two reads of the same expert weights.
+Unset STRATA_PAIR_PIPELINE to restore the packed joint pass.
+
+### Measured trade-off
+
+On two 16 GiB V100s at 150 W each, Q8_K_XL, split 22/18, one GPU vision
+encoder and two slots, 100 fixed requests (2,611 input tokens each) took
+285.63 s packed and 323.16 s with separate hand-offs. Both runs verified
+50 pairs after warm-up. Output totals differed (9,233 vs 9,069 tokens).
+Mean joint read increased from 3,274 to 4,027 ms per pair and streamed
+expert bytes from 18.53 to 35.85 GB per pair. Mean hand-off wait was
+2.36 ms. Keep packed mode on this configuration. This comparison changes
+scheduling and early copies together and does not isolate the early copies.
+
 ## Offline checks
 
 Run from the repository root on Linux with a C++20 compiler and the server dependencies.
